@@ -74,16 +74,22 @@ def load_val_goal_episodes(val_path: str, num_episodes: int, delta_steps: int = 
     return goals
 
 
-def set_env_state_from_vec(env, state: np.ndarray) -> None:
-    """Restore agent and block pose in gym_pusht for reproducible goal-reaching evaluation."""
-    u = env.unwrapped
-    u.agent.position = (float(state[0]), float(state[1]))
-    u.agent.velocity = (0.0, 0.0)
-    u.block.position = (float(state[2]), float(state[3]))
-    u.block.velocity = (0.0, 0.0)
-    u.block.angle = float(np.arctan2(state[5], state[4]))
-    u.block.angular_velocity = 0.0
-    u.space.step(0.0)
+def set_env_state_from_vec(env, state: np.ndarray, seed: int | None = None):
+    """Reset gym_pusht to an exact agent/block pose; returns the reset observation.
+
+    Uses the env's own reset_to_state path: poking pymunk bodies + space.step(0) leaves the
+    rendered shapes stale (frames kept showing the random reset scene).
+    """
+    angle = float(np.arctan2(state[5], state[4]))
+    # gym_pusht sets position then angle, and pymunk rotates about the CoM (off the body
+    # origin), so pre-shift the position by R(angle)c - c to land on the requested pose.
+    if not hasattr(env.unwrapped, "block"):
+        env.reset(seed=seed)  # block body only exists after the first reset
+    c = np.asarray(env.unwrapped.block.center_of_gravity, dtype=np.float64)
+    rot_c = np.array([c[0] * np.cos(angle) - c[1] * np.sin(angle), c[0] * np.sin(angle) + c[1] * np.cos(angle)])
+    block_pos = np.asarray(state[2:4], dtype=np.float64) + rot_c - c
+    obs, _ = env.reset(seed=seed, options={"reset_to_state": [float(state[0]), float(state[1]), *block_pos, angle]})
+    return obs
 
 
 @torch.no_grad()
@@ -132,9 +138,8 @@ def evaluate_planner(
     results = []
     try:
         for i, g in enumerate(tqdm(goals, desc="Evaluating MPC")):
-            env.reset(seed=10_000 + i)
-            set_env_state_from_vec(env, g["start_state"])
-            cur_frame = get_frame(env, env.render(), img_size=img_size)
+            obs = set_env_state_from_vec(env, g["start_state"], seed=10_000 + i)
+            cur_frame = get_frame(env, obs, img_size=img_size)
             cur_state = extract_state_vector(env, None)
             goal_frame = g["goal_frame"]
             goal_state = g["goal_state"]
