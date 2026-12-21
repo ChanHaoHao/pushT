@@ -1,0 +1,65 @@
+seed: 42
+
+env:
+  env_id: "gym_pusht/PushT-v0"
+  obs_type: "pixels"
+  img_size: 96
+  frame_skip: 5            # repeat/execute 5 sim steps per world-model step
+  max_episode_steps: 300   # raw gym steps (=> 60 macro-steps at frame_skip=5)
+  action_low: 0.0
+  action_high: 512.0
+
+data:
+  train_path: "data/pusht_train.h5"
+  val_path: "data/pusht_val.h5"
+  seq_len: 8               # macro-steps per training window (history + target)
+  train_stride: 2          # stride across episode windows (reduces redundant overlap)
+  num_workers: 4
+  batch_size: 128
+
+model:
+  encoder_type: "vit_tiny" # "vit_tiny" | "cnn"
+  img_size: 96
+  patch_size: 8
+  latent_dim: 192
+  enc_dim: 192
+  enc_depth: 6             # 6 for fast laptop training; set 12 for full ViT-Tiny
+  enc_heads: 3
+  pred_dim: 192
+  pred_depth: 4            # 4 for fast laptop training; set 6 for larger capacity
+  pred_heads: 6
+  dropout: 0.0
+  pred_residual: false
+  action_dim: 2
+  # SIGReg (Epps-Pulley Sliced Isotropic Gaussian Regularizer)
+  sigreg_num_proj: 256
+  sigreg_knots: 17
+  sigreg_t_max: 3.0
+
+train:
+  epochs: 30
+  lr: 5.0e-4
+  weight_decay: 1.0e-2
+  warmup_epochs: 2
+  grad_clip: 1.0
+  sigreg_weight: 0.05      # lambda in L_pred + lambda * L_sigreg
+  rollout_steps: 3         # 1 = teacher-forced; >1 adds multi-step latent rollout loss
+  rollout_weight: 0.5
+  amp: true
+  amp_dtype: "bfloat16"    # RTX 4050 Ada natively supports bfloat16
+  compile: false           # set true once debugging is done for extra throughput
+  eval_every: 2
+  probe_max_samples: 2048
+  save_dir: "runs/lewm_pusht"
+
+planner:
+  method: "cem"            # "cem" | "mppi"
+  horizon: 6               # macro-steps to imagine ahead (6 * 5 = 30 sim steps)
+  num_samples: 256         # candidate action sequences per iteration
+  num_elites: 32           # top sequences kept for CEM update
+  num_iters: 6             # optimization rounds per replan
+  action_exec: 2           # receding horizon: execute first k macro-steps before replanning
+  init_std: 0.6            # in normalized [-1, 1] action space
+  temperature: 0.5         # MPPI softmax temperature
+  action_mode: "delta"     # "delta" (relative to current agent pos) | "absolute"
+  delta_scale: 0.35        # max normalized step size in delta mode
