@@ -10,3 +10,5 @@ wheels/
 .venv
 
 runs/
+# Generated datasets (regenerate with pusht_jepa.collect_data)
+data/

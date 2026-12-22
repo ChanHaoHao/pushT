@@ -133,6 +133,7 @@ def evaluate_planner(
         env_id=ecfg.get("env_id", "gym_pusht/PushT-v0"),
         obs_type="pixels_agent_pos",
         max_episode_steps=max_macro_steps * frame_skip + 10,
+        img_size=img_size,
     )
 
     results = []

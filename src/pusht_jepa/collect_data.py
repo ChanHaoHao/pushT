@@ -95,6 +95,7 @@ def _collect_episode(args: tuple[Any, ...]) -> dict[str, np.ndarray]:
         obs_type="pixels_agent_pos",
         max_episode_steps=max_macro_steps * frame_skip,
         seed=int(ep_seed),
+        img_size=img_size,
     )
 
     try:

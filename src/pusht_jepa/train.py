@@ -300,12 +300,16 @@ def main() -> None:
     tcfg = cfg["train"]
     save_dir = Path(tcfg["save_dir"])
     save_dir.mkdir(parents=True, exist_ok=True)
-    with open(save_dir / "config.yaml", "w") as f:
-        yaml.safe_dump(cfg, f)
 
     train_stride = int(dcfg.get("train_stride", 1))
     train_ds = PushTSequenceDataset(dcfg["train_path"], seq_len=int(dcfg["seq_len"]), stride=train_stride)
     val_ds = PushTSequenceDataset(dcfg["val_path"], seq_len=int(dcfg["seq_len"]), stride=2)
+    if train_ds.img_size != val_ds.img_size:
+        raise ValueError(f"train/val resolution mismatch: {train_ds.img_size} vs {val_ds.img_size}")
+    # The dataset's resolution wins, so the model and the evaluator (via the checkpoint cfg) match it.
+    cfg["model"]["img_size"] = cfg["env"]["img_size"] = train_ds.img_size
+    with open(save_dir / "config.yaml", "w") as f:
+        yaml.safe_dump(cfg, f)
     print(f"Dataset: train={len(train_ds)} windows (stride={train_stride}), val={len(val_ds)} windows | device={device}")
 
     num_workers = int(dcfg.get("num_workers", 4))

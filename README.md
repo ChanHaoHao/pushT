@@ -11,8 +11,12 @@ Compact end-to-end pixel-to-latent Joint-Embedding Predictive Architecture (JEPA
 ## Quickstart
 
 ```bash
-# 1. Collect compact diverse PushT dataset (lzf-compressed HDF5, uint8 96x96)
+# 1. Collect compact diverse PushT dataset (lzf-compressed HDF5, uint8 RGB)
+#    --img-size sets the render resolution (default 96); training follows the dataset's size.
+#    Keep img_size divisible by model.patch_size for the ViT encoder.
 uv run python -m pusht_jepa.collect_data --train-episodes 600 --val-episodes 80
+uv run python -m pusht_jepa.collect_data --img-size 128 \
+    --train-path data/pusht_train_128.h5 --val-path data/pusht_val_128.h5
 
 # 2. Train end-to-end JEPA world model (BF16 AMP on RTX 4050)
 uv run python -m pusht_jepa.train --config configs/default.yaml

@@ -20,8 +20,9 @@ def make_pusht_env(
     obs_type: str = "pixels_agent_pos",
     max_episode_steps: int = 300,
     seed: int | None = None,
+    img_size: int = 96,
 ):
-    """Create a headless PushT gymnasium environment."""
+    """Create a headless PushT gymnasium environment rendering pixel observations at img_size."""
     configure_headless()
     import gymnasium as gym
     import gym_pusht  # noqa: F401  (registers PushT environments)
@@ -31,6 +32,9 @@ def make_pusht_env(
         obs_type=obs_type,
         render_mode="rgb_array",
         max_episode_steps=max_episode_steps,
+        # Render natively at img_size; gym_pusht defaults to 96 and resizing after would upsample.
+        observation_width=img_size,
+        observation_height=img_size,
     )
     if seed is not None:
         env.reset(seed=seed)
