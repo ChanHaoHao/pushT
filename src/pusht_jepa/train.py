@@ -265,10 +265,16 @@ def main() -> None:
     parser.add_argument("--lr", type=float, default=None)
     parser.add_argument("--sadl-weight", type=float, default=None)
     parser.add_argument("--max-steps-per-epoch", type=int, default=None)
+    parser.add_argument("--resume", type=str, default=None,
+                        help="checkpoint (latest.pt) to continue: uses its cfg, weights and LR schedule position")
     args = parser.parse_args()
 
-    with open(args.config, "r") as f:
-        cfg = yaml.safe_load(f)
+    resume = torch.load(args.resume, map_location="cpu", weights_only=False) if args.resume else None
+    if resume is not None:
+        cfg = resume["cfg"]
+    else:
+        with open(args.config, "r") as f:
+            cfg = yaml.safe_load(f)
 
     if args.epochs is not None:
         cfg["train"]["epochs"] = args.epochs
@@ -342,6 +348,8 @@ def main() -> None:
     )
 
     model = PushTJEPA(cfg).to(device)
+    if resume is not None:
+        model.load_state_dict(resume["model"])
     total_params, trainable_params = count_parameters(model)
     print(
         f"Model ({cfg['model']['encoder_type']}): "
@@ -364,9 +372,11 @@ def main() -> None:
         steps_per_epoch = min(steps_per_epoch, args.max_steps_per_epoch)
     total_steps = epochs * steps_per_epoch
     warmup_steps = int(float(tcfg.get("warmup_epochs", 2)) * steps_per_epoch)
-    scheduler = torch.optim.lr_scheduler.LambdaLR(
-        optimizer, build_lr_lambda(warmup_steps, total_steps)
-    )
+    start_epoch = resume["epoch"] + 1 if resume is not None else 1
+    lr_fn = build_lr_lambda(warmup_steps, total_steps)
+    start_step = (start_epoch - 1) * steps_per_epoch
+    # shortcut: optimizer moments are not checkpointed, so AdamW restarts them on resume; save them if resumes become common.
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda s: lr_fn(s + start_step))
 
     use_amp = bool(tcfg.get("amp", True)) and device.type == "cuda"
     amp_dtype = get_amp_dtype(tcfg.get("amp_dtype", "bfloat16"))
@@ -378,11 +388,18 @@ def main() -> None:
     rollout_weight = float(tcfg.get("rollout_weight", 0.5))
     sadl_weight = float(tcfg.get("sadl_weight", 0.0))
 
-    best_score = float("inf")
-    history: list[dict[str, float]] = []
     csv_path = save_dir / "metrics.csv"
+    history: list[dict[str, float]] = []
+    if resume is not None and csv_path.exists():
+        with open(csv_path, newline="") as f:
+            history = [{k: float(v) for k, v in r.items() if v != ""} for r in csv.DictReader(f)]
+        history = [r for r in history if r["epoch"] < start_epoch]
+    best_score = min(
+        (r.get("val_roll_k3_vs_copy", r.get("val_pred_loss", float("inf"))) for r in history if "val_pred_loss" in r),
+        default=float("inf"),
+    )
 
-    for epoch in range(1, epochs + 1):
+    for epoch in range(start_epoch, epochs + 1):
         model.train()
         t0 = time.time()
         accum = {"loss": 0.0, "pred_loss": 0.0, "sigreg_loss": 0.0, "roll_loss": 0.0, "sadl_loss": 0.0}
