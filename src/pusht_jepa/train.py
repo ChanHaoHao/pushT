@@ -25,7 +25,7 @@ from pusht_jepa.metrics import (
     evaluate_linear_probe,
     evaluate_open_loop_rollout,
 )
-from pusht_jepa.models import PushTJEPA, count_parameters
+from pusht_jepa.models import PushTJEPA, count_parameters, sadl_bridge
 
 
 def set_seed(seed: int) -> None:
@@ -61,9 +61,10 @@ def compute_loss(
     sigreg_weight: float,
     rollout_steps: int = 1,
     rollout_weight: float = 0.5,
+    sadl_weight: float = 0.0,
 ) -> tuple[torch.Tensor, dict[str, float], torch.Tensor]:
-    """Compute teacher-forced next-latent MSE + optional multi-step rollout MSE + SIGReg."""
-    z = model.encode_sequence(obs)  # (B, T, D)
+    """Compute teacher-forced next-latent MSE + optional multi-step rollout MSE + SIGReg (+ SADL)."""
+    z, h = model.encode_sequence(obs, return_h=True)  # (B, T, D), (B, T, D_h)
     z_in = z[:, :-1]
     z_target = z[:, 1:]
 
@@ -83,12 +84,15 @@ def compute_loss(
 
     sigreg_loss = model.sigreg(z)
     total = pred_loss + sigreg_weight * sigreg_loss + rollout_weight * roll_loss
+    sadl_loss = sadl_bridge(h, z, sigreg_loss, model.sigreg) if sadl_weight > 0 else z.new_tensor(0.0)
+    total = total + sadl_weight * sadl_loss
 
     stats = {
         "loss": float(total.detach().item()),
         "pred_loss": float(pred_loss.detach().item()),
         "sigreg_loss": float(sigreg_loss.detach().item()),
         "roll_loss": float(roll_loss.detach().item()),
+        "sadl_loss": float(sadl_loss.detach().item()),
     }
     return total, stats, z.detach()
 
@@ -259,6 +263,7 @@ def main() -> None:
     parser.add_argument("--rollout-steps", type=int, default=None)
     parser.add_argument("--sigreg-weight", type=float, default=None)
     parser.add_argument("--lr", type=float, default=None)
+    parser.add_argument("--sadl-weight", type=float, default=None)
     parser.add_argument("--max-steps-per-epoch", type=int, default=None)
     args = parser.parse_args()
 
@@ -281,6 +286,8 @@ def main() -> None:
         cfg["train"]["sigreg_weight"] = args.sigreg_weight
     if args.lr is not None:
         cfg["train"]["lr"] = args.lr
+    if args.sadl_weight is not None:
+        cfg["train"]["sadl_weight"] = args.sadl_weight
 
     set_seed(int(cfg.get("seed", 42)))
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -365,6 +372,7 @@ def main() -> None:
     eval_every = int(tcfg.get("eval_every", 2))
     rollout_steps = int(tcfg.get("rollout_steps", 1))
     rollout_weight = float(tcfg.get("rollout_weight", 0.5))
+    sadl_weight = float(tcfg.get("sadl_weight", 0.0))
 
     best_score = float("inf")
     history: list[dict[str, float]] = []
@@ -373,7 +381,7 @@ def main() -> None:
     for epoch in range(1, epochs + 1):
         model.train()
         t0 = time.time()
-        accum = {"loss": 0.0, "pred_loss": 0.0, "sigreg_loss": 0.0, "roll_loss": 0.0}
+        accum = {"loss": 0.0, "pred_loss": 0.0, "sigreg_loss": 0.0, "roll_loss": 0.0, "sadl_loss": 0.0}
         n_steps = 0
 
         pbar = tqdm(train_loader, total=steps_per_epoch, desc=f"Epoch {epoch}/{epochs}", leave=False)
@@ -392,6 +400,7 @@ def main() -> None:
                     sigreg_weight=sigreg_weight,
                     rollout_steps=rollout_steps,
                     rollout_weight=rollout_weight,
+                    sadl_weight=sadl_weight,
                 )
 
             if scaler.is_enabled():

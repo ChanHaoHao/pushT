@@ -136,8 +136,8 @@ class ViTEncoder(nn.Module):
                 if m.bias is not None:
                     nn.init.zeros_(m.bias)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # x: (B, 3, H, W)
+    def forward(self, x: torch.Tensor, return_h: bool = False):
+        # x: (B, 3, H, W); return_h also returns the pre-projector readout h (for SADL)
         b = x.shape[0]
         tokens = self.patch_embed(x).flatten(2).transpose(1, 2)  # (B, N, D)
         cls = self.cls_token.expand(b, -1, -1)
@@ -149,7 +149,8 @@ class ViTEncoder(nn.Module):
         feat = torch.cat([tokens[:, 0], tokens[:, 1:].mean(dim=1)], dim=-1)
         # Run projector + BatchNorm in float32 to avoid BF16 quantization of subtle frame diffs
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
-            return self.projector(feat.float())
+            z = self.projector(feat.float())
+        return (z, feat) if return_h else z
 
 
 class CNNEncoder(nn.Module):
@@ -186,10 +187,11 @@ class CNNEncoder(nn.Module):
             nn.BatchNorm1d(latent_dim, affine=False, eps=1e-4, momentum=0.05),
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, return_h: bool = False):
         feat = self.conv(x)
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
-            return self.head(feat.float())
+            z = self.head(feat.float())
+        return (z, feat.flatten(1)) if return_h else z
 
 
 class AdaLNBlock(nn.Module):
@@ -347,9 +349,12 @@ class PushTJEPA(nn.Module):
         )
         self.latent_dim = latent_dim
 
-    def encode_sequence(self, obs: torch.Tensor) -> torch.Tensor:
+    def encode_sequence(self, obs: torch.Tensor, return_h: bool = False):
         """Encode (B, T, 3, H, W) -> (B, T, D)."""
         b, t, c, h, w = obs.shape
+        if return_h:
+            z, feat = self.encoder(obs.reshape(b * t, c, h, w), return_h=True)
+            return z.reshape(b, t, -1), feat.reshape(b, t, -1)
         z = self.encoder(obs.reshape(b * t, c, h, w))
         return z.reshape(b, t, -1)
 
@@ -411,6 +416,62 @@ class PushTJEPA(nn.Module):
             a_hist = a_seq
 
         return torch.cat(preds, dim=1)
+
+
+def _logdet_capacity(cov: torch.Tensor, snr: float) -> torch.Tensor:
+    """Normalized finite-SNR log-det capacity in [0, 1]: logdet(I + snr*C) / (d*log(1+snr))."""
+    eye = torch.eye(cov.shape[0], device=cov.device, dtype=cov.dtype)
+    return (torch.linalg.slogdet(eye + snr * cov)[1] / (cov.shape[0] * math.log1p(snr))).clamp(0.0, 1.0)
+
+
+def _excitation_capacity(x: torch.Tensor, snr: float, eps: float) -> torch.Tensor:
+    """Capacity of Cov(x) / E[x^2]: drops when a shared mean eats the energy, not only on rank loss."""
+    c = x - x.mean(0, keepdim=True)
+    return _logdet_capacity(c.T @ c / x.shape[0] / x.square().mean().clamp_min(eps), snr)
+
+
+def sadl_bridge(
+    h: torch.Tensor,
+    z: torch.Tensor,
+    sigreg_loss: torch.Tensor,
+    sigreg: SIGReg,
+    ridge: float = 1e-3,
+    snr: float = 9.0,
+    demand_alpha: float = 0.5,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """SADL supply regularizer (Sun et al., arXiv 2611.21596; port of zju3dv/SADL
+    CanonicalCapacityMatching, mode reference_excitation_free_energy).
+
+    BatchNorm in the projector hides an encoder readout h that is dominated by an
+    input-shared component. Penalize [log demand(z) - log supply(h)]_+^2 where demand
+    comes only from detached z and supply = min(excitation(h), CCA capacity h -> sg(z)),
+    so gradients reach the encoder only.
+    """
+    with torch.amp.autocast(device_type=h.device.type, enabled=False):
+        h = h.reshape(-1, h.shape[-1]).float()
+        z_sg = z.detach().reshape(-1, z.shape[-1]).float()
+        n = h.shape[0]
+        hc = h - h.mean(0, keepdim=True)
+        zc = z_sg - z_sg.mean(0, keepdim=True)
+        cov_h, cov_z, cov_hz = hc.T @ hc / n, zc.T @ zc / n, hc.T @ zc / n
+        # Regularized CCA (relative ridge kept in autograd, as upstream does).
+        chol_h = torch.linalg.cholesky(cov_h + ridge * cov_h.diagonal().mean().clamp_min(eps) * torch.eye(cov_h.shape[0], device=h.device))
+        chol_z = torch.linalg.cholesky(cov_z + ridge * cov_z.diagonal().mean().clamp_min(eps) * torch.eye(cov_z.shape[0], device=h.device))
+        canon = torch.linalg.solve_triangular(
+            chol_z, torch.linalg.solve_triangular(chol_h, cov_hz, upper=False).T, upper=False
+        ).T
+        gram = canon @ canon.T if canon.shape[0] <= canon.shape[1] else canon.T @ canon
+        supply = torch.minimum(_excitation_capacity(h, snr, eps), _logdet_capacity(gram, snr))
+
+        with torch.no_grad():
+            # D(0): SIGReg energy at complete collapse, so D(z)/D(0) is dimensionless.
+            d0 = sigreg(torch.zeros_like(z_sg)).clamp_min(eps)
+            external = (1.0 - sigreg_loss.detach().float() / d0).clamp(0.0, 1.0)
+            attainable = _excitation_capacity(z_sg, snr, eps)
+            demand = external.pow(1.0 - demand_alpha) * attainable.pow(demand_alpha)
+        gap = F.relu(torch.log(demand + eps) - torch.log(supply + eps))
+        return gap.square()
 
 
 def count_parameters(model: nn.Module) -> tuple[int, int]:
