@@ -32,8 +32,9 @@ class PushTSequenceDataset(Dataset):
     Opens one HDF5 handle per worker process so RAM usage stays tiny even on large datasets.
     """
 
-    def __init__(self, h5_path: str | Path, seq_len: int = 8, stride: int = 1):
+    def __init__(self, h5_path: str | Path, seq_len: int = 8, stride: int = 1, raw_uint8: bool = False):
         super().__init__()
+        self.raw_uint8 = raw_uint8  # return frames as uint8 (T, H, W, 3); caller normalises on GPU
         self.h5_path = str(h5_path)
         self.seq_len = int(seq_len)
         self.stride = int(stride)
@@ -76,7 +77,7 @@ class PushTSequenceDataset(Dataset):
         # states: (seq_len, 6) float32 [agent_x, agent_y, block_x, block_y, cos, sin]
         states = np.asarray(grp["states"][start:end], dtype=np.float32)
 
-        obs = preprocess_obs_tensor(torch.from_numpy(frames))
+        obs = torch.from_numpy(frames) if self.raw_uint8 else preprocess_obs_tensor(torch.from_numpy(frames))
         return {
             "obs": obs,
             "actions": torch.from_numpy(actions),

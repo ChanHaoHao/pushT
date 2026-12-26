@@ -265,6 +265,8 @@ def main() -> None:
     parser.add_argument("--lr", type=float, default=None)
     parser.add_argument("--sadl-weight", type=float, default=None)
     parser.add_argument("--max-steps-per-epoch", type=int, default=None)
+    parser.add_argument("--train-path", type=str, default=None)
+    parser.add_argument("--val-path", type=str, default=None)
     parser.add_argument("--resume", type=str, default=None,
                         help="checkpoint (latest.pt) to continue: uses its cfg, weights and LR schedule position")
     args = parser.parse_args()
@@ -294,6 +296,10 @@ def main() -> None:
         cfg["train"]["lr"] = args.lr
     if args.sadl_weight is not None:
         cfg["train"]["sadl_weight"] = args.sadl_weight
+    if args.train_path is not None:
+        cfg["data"]["train_path"] = args.train_path
+    if args.val_path is not None:
+        cfg["data"]["val_path"] = args.val_path
 
     set_seed(int(cfg.get("seed", 42)))
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")

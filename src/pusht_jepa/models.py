@@ -7,6 +7,7 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 
 class SIGReg(nn.Module):
@@ -101,9 +102,12 @@ class ViTEncoder(nn.Module):
         num_heads: int = 3,
         latent_dim: int = 192,
         dropout: float = 0.0,
+        proj_hidden: int | None = None,
+        grad_checkpoint: bool = False,
     ):
         super().__init__()
         assert img_size % patch_size == 0, "img_size must be divisible by patch_size"
+        self.grad_checkpoint = grad_checkpoint
         num_patches = (img_size // patch_size) ** 2
 
         self.patch_embed = nn.Conv2d(in_chans, embed_dim, kernel_size=patch_size, stride=patch_size)
@@ -114,9 +118,9 @@ class ViTEncoder(nn.Module):
         )
         self.norm = nn.LayerNorm(embed_dim)
         self.projector = nn.Sequential(
-            nn.Linear(embed_dim * 2, embed_dim * 2),
+            nn.Linear(embed_dim * 2, proj_hidden or embed_dim * 2),
             nn.GELU(),
-            nn.Linear(embed_dim * 2, latent_dim, bias=False),
+            nn.Linear(proj_hidden or embed_dim * 2, latent_dim, bias=False),
             nn.BatchNorm1d(latent_dim, affine=False, eps=1e-4, momentum=0.05),
         )
         self._init_weights()
@@ -142,8 +146,10 @@ class ViTEncoder(nn.Module):
         tokens = self.patch_embed(x).flatten(2).transpose(1, 2)  # (B, N, D)
         cls = self.cls_token.expand(b, -1, -1)
         tokens = torch.cat([cls, tokens], dim=1) + self.pos_embed
+        # Recompute block activations in backward to fit the 12-layer encoder in 6 GB
+        ckpt = self.grad_checkpoint and self.training and torch.is_grad_enabled()
         for blk in self.blocks:
-            tokens = blk(tokens)
+            tokens = checkpoint(blk, tokens, use_reentrant=False) if ckpt else blk(tokens)
         tokens = self.norm(tokens)
         # Combine CLS token + patch mean for stronger spatial coverage in PushT
         feat = torch.cat([tokens[:, 0], tokens[:, 1:].mean(dim=1)], dim=-1)
@@ -194,20 +200,45 @@ class CNNEncoder(nn.Module):
         return (z, feat.flatten(1)) if return_h else z
 
 
+class WideCausalAttention(nn.Module):
+    """Causal self-attention whose inner width heads*dim_head may differ from dim (as in LeWM's predictor)."""
+
+    def __init__(self, dim: int, num_heads: int, dim_head: int, dropout: float = 0.0):
+        super().__init__()
+        self.num_heads = num_heads
+        self.dropout = dropout
+        self.to_qkv = nn.Linear(dim, 3 * num_heads * dim_head, bias=False)
+        self.out = nn.Linear(num_heads * dim_head, dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, t, _ = x.shape
+        q, k, v = self.to_qkv(x).view(b, t, 3, self.num_heads, -1).permute(2, 0, 3, 1, 4)
+        y = F.scaled_dot_product_attention(q, k, v, dropout_p=self.dropout if self.training else 0.0, is_causal=True)
+        return self.out(y.transpose(1, 2).reshape(b, t, -1))
+
+
 class AdaLNBlock(nn.Module):
     """Causal Transformer block conditioned on action embeddings via AdaLN-Zero."""
 
-    def __init__(self, dim: int, num_heads: int, mlp_ratio: float = 4.0, dropout: float = 0.0):
+    def __init__(
+        self,
+        dim: int,
+        num_heads: int,
+        mlp_ratio: float = 4.0,
+        dropout: float = 0.0,
+        mlp_dim: int | None = None,
+        dim_head: int | None = None,
+    ):
         super().__init__()
         self.norm1 = nn.LayerNorm(dim, elementwise_affine=False)
-        self.attn = nn.MultiheadAttention(
-            embed_dim=dim,
-            num_heads=num_heads,
-            dropout=dropout,
-            batch_first=True,
+        # dim_head=None keeps nn.MultiheadAttention so checkpoints saved before this option still load
+        self.attn = (
+            WideCausalAttention(dim, num_heads, dim_head, dropout)
+            if dim_head
+            else nn.MultiheadAttention(embed_dim=dim, num_heads=num_heads, dropout=dropout, batch_first=True)
         )
         self.norm2 = nn.LayerNorm(dim, elementwise_affine=False)
-        hidden = int(dim * mlp_ratio)
+        hidden = mlp_dim or int(dim * mlp_ratio)
         self.mlp = nn.Sequential(
             nn.Linear(dim, hidden),
             nn.GELU(),
@@ -227,12 +258,10 @@ class AdaLNBlock(nn.Module):
     def forward(self, x: torch.Tensor, cond: torch.Tensor, causal_mask: torch.Tensor) -> torch.Tensor:
         shift1, scale1, gate1, shift2, scale2, gate2 = self.ada_mlp(cond).chunk(6, dim=-1)
         h1 = self.norm1(x) * (1.0 + scale1) + shift1
-        attn_out, _ = self.attn(
-            h1, h1, h1,
-            attn_mask=causal_mask,
-            is_causal=True,
-            need_weights=False,
-        )
+        if isinstance(self.attn, WideCausalAttention):
+            attn_out = self.attn(h1)
+        else:
+            attn_out, _ = self.attn(h1, h1, h1, attn_mask=causal_mask, is_causal=True, need_weights=False)
         x = x + gate1 * attn_out
         h2 = self.norm2(x) * (1.0 + scale2) + shift2
         x = x + gate2 * self.mlp(h2)
@@ -252,6 +281,8 @@ class CausalActionPredictor(nn.Module):
         max_len: int = 32,
         dropout: float = 0.0,
         residual: bool = False,
+        mlp_dim: int | None = None,
+        dim_head: int | None = None,
     ):
         super().__init__()
         self.max_len = max_len
@@ -266,7 +297,7 @@ class CausalActionPredictor(nn.Module):
         nn.init.trunc_normal_(self.pos_embed, std=0.02)
 
         self.blocks = nn.ModuleList(
-            [AdaLNBlock(dim, num_heads, mlp_ratio=4.0, dropout=dropout) for _ in range(depth)]
+            [AdaLNBlock(dim, num_heads, mlp_ratio=4.0, dropout=dropout, mlp_dim=mlp_dim, dim_head=dim_head) for _ in range(depth)]
         )
         self.final_norm = nn.LayerNorm(dim)
         self.head = nn.Linear(dim, latent_dim)
@@ -321,6 +352,8 @@ class PushTJEPA(nn.Module):
                 num_heads=int(mcfg.get("enc_heads", 3)),
                 latent_dim=latent_dim,
                 dropout=dropout,
+                proj_hidden=mcfg.get("proj_hidden"),
+                grad_checkpoint=bool(mcfg.get("grad_checkpoint", False)),
             )
         elif enc_type == "cnn":
             self.encoder = CNNEncoder(
@@ -341,6 +374,8 @@ class PushTJEPA(nn.Module):
             max_len=max_len,
             dropout=dropout,
             residual=bool(mcfg.get("pred_residual", False)),
+            mlp_dim=mcfg.get("pred_mlp_dim"),
+            dim_head=mcfg.get("pred_dim_head"),
         )
         self.sigreg = SIGReg(
             num_proj=int(mcfg.get("sigreg_num_proj", 256)),
